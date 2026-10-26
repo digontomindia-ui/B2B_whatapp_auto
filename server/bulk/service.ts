@@ -4,13 +4,9 @@ import {
   CustomerState,
   MessageStatus
 } from "@prisma/client";
-import {
-  sendOutboundTextMessage,
-  sendOutboundTemplateMessage,
-  resolveCustomerTemplateVariable
-} from "@/server/messages/service";
 import prisma from "@/lib/prisma";
 import { realtimeBroadcaster } from "@/server/realtime/broadcaster";
+import { enqueueBroadcastRecipients } from "@/server/queue/broadcast-queue";
 
 export async function createBulkMessageJob({
   type,
@@ -142,9 +138,24 @@ export async function createBulkMessageJob({
 
   realtimeBroadcaster.broadcast("BULK_JOB_CREATED", bulkJob);
 
-  // 3. Trigger immediate asynchronous processing loop in background
-  executeBulkJob(bulkJob.id).catch((err) => {
-    console.error(`[BulkJob] Failed executing job ${bulkJob.id}:`, err);
+  // 3. Fetch recipient records with IDs to enqueue into BullMQ
+  const recipients = await prisma.bulkMessageRecipient.findMany({
+    where: { bulkJobId: bulkJob.id },
+    select: { id: true, customerId: true }
+  });
+
+  // 4. Enqueue into BullMQ queue with rate-limited worker (10 msg/sec per phone number)
+  await enqueueBroadcastRecipients(bulkJob.id, type, recipients, {
+    content: content || undefined,
+    templateSnapshot: templateName
+      ? {
+          templateId,
+          templateName,
+          language,
+          components,
+          variableConfigurations
+        }
+      : undefined
   });
 
   return {
@@ -156,218 +167,6 @@ export async function createBulkMessageJob({
       optedOut: optedOutCount
     }
   };
-}
-
-async function executeBulkJob(jobId: string) {
-  const job = await prisma.bulkMessageJob.findUnique({
-    where: { id: jobId }
-  });
-  if (!job) return;
-
-  // Mark job as RUNNING
-  await prisma.bulkMessageJob.update({
-    where: { id: jobId },
-    data: {
-      status: BulkJobStatus.RUNNING,
-      startedAt: new Date()
-    }
-  });
-
-  const recipients = await prisma.bulkMessageRecipient.findMany({
-    where: { bulkJobId: jobId, status: MessageStatus.QUEUED },
-    include: { customer: true }
-  });
-
-  let sentCounter = 0;
-  let failedCounter = 0;
-
-  for (const recipient of recipients) {
-    try {
-      // Mark recipient as SENDING
-      await prisma.bulkMessageRecipient.update({
-        where: { id: recipient.id },
-        data: { status: MessageStatus.SENDING }
-      });
-
-      let resultingMsg;
-
-      if (job.type === BulkJobType.MESSAGE && job.content) {
-        resultingMsg = await sendOutboundTextMessage({
-          customerId: recipient.customerId,
-          text: job.content,
-          bulkJobId: job.id,
-          bulkRecipientId: recipient.id
-        });
-      } else if (job.type === BulkJobType.TEMPLATE && job.templateSnapshot) {
-        const snap = job.templateSnapshot as {
-          templateId?: string;
-          templateName: string;
-          language: string;
-          components?: unknown[];
-          variableConfigurations?: Record<
-            string,
-            {
-              type?: "static" | "dynamic";
-              field?: string;
-              customField?: string;
-              sample?: string;
-              fallback?: string;
-              staticValue?: string;
-            }
-          >;
-        };
-
-        let recipientComponents = snap.components;
-
-        if (
-          snap.variableConfigurations &&
-          Object.keys(snap.variableConfigurations).length > 0
-        ) {
-          if (Array.isArray(snap.components) && snap.components.length > 0) {
-            recipientComponents = snap.components.map((comp: unknown) => {
-              const c = comp as Record<string, unknown>;
-              const cType = String(c.type || "").toLowerCase();
-              if (
-                (cType === "body" || cType === "header") &&
-                Array.isArray(c.parameters)
-              ) {
-                return {
-                  ...c,
-                  parameters: c.parameters.map(
-                    (param: unknown, idx: number) => {
-                      const p = param as Record<string, unknown>;
-                      const varKey =
-                        cType === "header" ? "header_1" : String(idx + 1);
-                      const cfg =
-                        snap.variableConfigurations?.[varKey] ||
-                        snap.variableConfigurations?.[String(idx + 1)];
-                      if (cfg) {
-                        const val =
-                          cfg.type === "static"
-                            ? cfg.staticValue || cfg.sample || ""
-                            : resolveCustomerTemplateVariable(
-                                recipient.customer,
-                                cfg
-                              );
-                        return { ...p, text: val };
-                      }
-                      return p;
-                    }
-                  )
-                };
-              }
-              return c;
-            });
-          } else {
-            // Build body component parameters directly from variableConfigurations
-            const keys = Object.keys(snap.variableConfigurations)
-              .filter((k) => !k.startsWith("header_"))
-              .sort((a, b) => parseInt(a, 10) - parseInt(b, 10));
-
-            const parameters = keys.map((k) => {
-              const cfg = snap.variableConfigurations![k];
-              const val =
-                cfg.type === "static"
-                  ? cfg.staticValue || cfg.sample || ""
-                  : resolveCustomerTemplateVariable(recipient.customer, cfg);
-              return { type: "text", text: val };
-            });
-
-            const headerCfg = snap.variableConfigurations["header_1"];
-            const newComps: unknown[] = [];
-            if (headerCfg) {
-              const hVal =
-                headerCfg.type === "static"
-                  ? headerCfg.staticValue || headerCfg.sample || ""
-                  : resolveCustomerTemplateVariable(
-                      recipient.customer,
-                      headerCfg
-                    );
-              newComps.push({
-                type: "header",
-                parameters: [{ type: "text", text: hVal }]
-              });
-            }
-            if (parameters.length > 0) {
-              newComps.push({ type: "body", parameters });
-            }
-            recipientComponents = newComps;
-          }
-        }
-
-        resultingMsg = await sendOutboundTemplateMessage({
-          customerId: recipient.customerId,
-          templateId: snap.templateId,
-          templateName: snap.templateName,
-          language: snap.language,
-          components: recipientComponents,
-          bulkJobId: job.id,
-          bulkRecipientId: recipient.id
-        });
-      }
-
-      if (resultingMsg?.status === MessageStatus.SENT) {
-        sentCounter++;
-        await prisma.bulkMessageRecipient.update({
-          where: { id: recipient.id },
-          data: {
-            status: MessageStatus.SENT,
-            messageId: resultingMsg.id,
-            sentAt: new Date()
-          }
-        });
-      } else {
-        failedCounter++;
-        await prisma.bulkMessageRecipient.update({
-          where: { id: recipient.id },
-          data: {
-            status: MessageStatus.FAILED,
-            messageId: resultingMsg?.id || null,
-            errorCode: resultingMsg?.errorCode || "FAILED",
-            errorMessage:
-              resultingMsg?.errorMessage || "Message failed to send",
-            failedAt: new Date()
-          }
-        });
-      }
-    } catch (err: unknown) {
-      failedCounter++;
-      const msg = err instanceof Error ? err.message : String(err);
-      await prisma.bulkMessageRecipient.update({
-        where: { id: recipient.id },
-        data: {
-          status: MessageStatus.FAILED,
-          errorCode: "EXCEPTION",
-          errorMessage: msg,
-          failedAt: new Date()
-        }
-      });
-    }
-
-    // Pacing interval to respect Meta Cloud API rate limits
-    await new Promise((resolve) => setTimeout(resolve, 80));
-  }
-
-  // Finalize Job status
-  const finalStatus =
-    failedCounter === 0
-      ? BulkJobStatus.COMPLETED
-      : sentCounter > 0
-        ? BulkJobStatus.PARTIAL
-        : BulkJobStatus.FAILED;
-
-  const completedJob = await prisma.bulkMessageJob.update({
-    where: { id: jobId },
-    data: {
-      status: finalStatus,
-      sentCount: sentCounter,
-      failedCount: failedCounter,
-      queuedCount: 0,
-      completedAt: new Date()
-    }
-  });
-
-  realtimeBroadcaster.broadcast("BULK_JOB_UPDATED", completedJob);
 }
 
 export async function getBulkJob(id: string) {

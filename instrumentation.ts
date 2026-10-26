@@ -5,5 +5,9 @@ export async function register() {
     const { startWebSocketServer } =
       await import("./server/realtime/ws-server");
     startWebSocketServer();
+
+    const { startBroadcastWorker } =
+      await import("./server/queue/broadcast-worker");
+    startBroadcastWorker();
   }
 }

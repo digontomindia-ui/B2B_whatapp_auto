@@ -66,10 +66,13 @@ export class WhatsAppClient {
       ...(options.headers || {})
     };
 
+    const signal = options.signal || AbortSignal.timeout(25000);
+
     try {
       const response = await fetch(url, {
         ...options,
-        headers
+        headers,
+        signal
       });
 
       const data = (await response.json().catch(() => ({}))) as T;

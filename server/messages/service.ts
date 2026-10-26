@@ -70,22 +70,44 @@ export async function sendOutboundTextMessage({
     activeConvId = conv.id;
   }
 
-  // 1. Create message locally in SENDING state
-  const message = await prisma.message.create({
-    data: {
-      customerId,
-      conversationId: activeConvId,
-      direction: MessageDirection.OUTBOUND,
-      type: MessageType.TEXT,
-      body: text,
-      status: MessageStatus.SENDING,
-      bulkJobId,
-      bulkRecipientId
-    },
-    include: { mediaAttachment: true }
-  });
+  // 1. Create or retrieve message for idempotency
+  let message = bulkRecipientId
+    ? await prisma.message.findFirst({
+        where: { bulkRecipientId },
+        include: { mediaAttachment: true }
+      })
+    : null;
 
-  realtimeBroadcaster.broadcast("MESSAGE_CREATED", message);
+  if (message) {
+    if (
+      message.metaMessageId ||
+      message.status === MessageStatus.SENT ||
+      message.status === MessageStatus.DELIVERED ||
+      message.status === MessageStatus.READ
+    ) {
+      return message;
+    }
+    message = await prisma.message.update({
+      where: { id: message.id },
+      data: { status: MessageStatus.SENDING },
+      include: { mediaAttachment: true }
+    });
+  } else {
+    message = await prisma.message.create({
+      data: {
+        customerId,
+        conversationId: activeConvId,
+        direction: MessageDirection.OUTBOUND,
+        type: MessageType.TEXT,
+        body: text,
+        status: MessageStatus.SENDING,
+        bulkJobId,
+        bulkRecipientId
+      },
+      include: { mediaAttachment: true }
+    });
+    realtimeBroadcaster.broadcast("MESSAGE_CREATED", message);
+  }
 
   // 2. Call Meta WhatsApp Cloud API
   const metaResult = await whatsappClient.sendText(
@@ -660,23 +682,46 @@ export async function sendOutboundTemplateMessage({
     components: resolvedComponents
   };
 
-  const message = await prisma.message.create({
-    data: {
-      customerId,
-      conversationId: activeConvId,
-      direction: MessageDirection.OUTBOUND,
-      type: MessageType.TEMPLATE,
-      body: `Template: ${templateName}`,
-      status: MessageStatus.SENDING,
-      templateId,
-      templateSnapshot: templateSnapshot as unknown as Prisma.InputJsonValue,
-      bulkJobId,
-      bulkRecipientId
-    },
-    include: { mediaAttachment: true }
-  });
+  // 1. Create or retrieve message for idempotency
+  let message = bulkRecipientId
+    ? await prisma.message.findFirst({
+        where: { bulkRecipientId },
+        include: { mediaAttachment: true }
+      })
+    : null;
 
-  realtimeBroadcaster.broadcast("MESSAGE_CREATED", message);
+  if (message) {
+    if (
+      message.metaMessageId ||
+      message.status === MessageStatus.SENT ||
+      message.status === MessageStatus.DELIVERED ||
+      message.status === MessageStatus.READ
+    ) {
+      return message;
+    }
+    message = await prisma.message.update({
+      where: { id: message.id },
+      data: { status: MessageStatus.SENDING },
+      include: { mediaAttachment: true }
+    });
+  } else {
+    message = await prisma.message.create({
+      data: {
+        customerId,
+        conversationId: activeConvId,
+        direction: MessageDirection.OUTBOUND,
+        type: MessageType.TEMPLATE,
+        body: `Template: ${templateName}`,
+        status: MessageStatus.SENDING,
+        templateId,
+        templateSnapshot: templateSnapshot as unknown as Prisma.InputJsonValue,
+        bulkJobId,
+        bulkRecipientId
+      },
+      include: { mediaAttachment: true }
+    });
+    realtimeBroadcaster.broadcast("MESSAGE_CREATED", message);
+  }
 
   // Send via Meta API
   const metaResult = await whatsappClient.sendTemplate({

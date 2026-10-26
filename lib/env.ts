@@ -1,6 +1,8 @@
 const env = process.env;
 
 export const DATABASE_URL = env.DATABASE_URL;
+export const REDIS_URL = env.REDIS_URL;
+
 export const IS_PRODUCTION = env.NODE_ENV === "production";
 
 export const JWT_ACCESS_SECRET = env.JWT_ACCESS_SECRET!;

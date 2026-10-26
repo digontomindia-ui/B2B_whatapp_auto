@@ -415,12 +415,12 @@ export function ConversationView({
                         (() => {
                           const isExternalPublic = Boolean(
                             msg.mediaAttachment.metaUrl &&
-                              !msg.mediaAttachment.metaUrl.includes(
-                                "fbsbx.com"
-                              ) &&
-                              !msg.mediaAttachment.metaUrl.includes(
-                                "facebook.com"
-                              )
+                            !msg.mediaAttachment.metaUrl.includes(
+                              "fbsbx.com"
+                            ) &&
+                            !msg.mediaAttachment.metaUrl.includes(
+                              "facebook.com"
+                            )
                           );
 
                           const mediaUrl = isExternalPublic
